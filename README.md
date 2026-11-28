@@ -82,25 +82,26 @@ Interactive commands:
 | `agent-shell-mermaid-async` | `t` | Render uncached diagrams asynchronously |
 | `agent-shell-mermaid-cache-directory` | `nil` | Custom cache directory (defaults to temp dir) |
 | `agent-shell-mermaid-fence-languages` | `'("mermaid")` | Fence language tags to render |
-| `agent-shell-mermaid-pele-theme` | `nil` | Alist of `--pele-*` CSS variable overrides merged over Emacs theme faces |
-| `agent-shell-mermaid-pele-css` | `nil` | Extra CSS rules injected as `<style>` in Pele SVGs (e.g. per-shape colors) |
+| `agent-shell-mermaid-theme` | `nil` | Alist of semantic theme overrides (`:surface`, `:surface-alt`, `:border`, `:line`, `:accent`, `:series`, etc.) applied across all backends |
+| `agent-shell-mermaid-svg-css` | `nil` | Extra CSS rules injected as `<style>` in SVG output (e.g. per-shape colors) |
 
-### Customizing Pele colors
+### Customizing colors
 
-By default, Pele structural diagrams inherit neutral colors from your active Emacs theme faces. To override any [Pele theme variable](https://pele.run/theming) (surfaces, borders, lines, accents, or `--pele-series-1`..`8`):
+By default, diagrams inherit neutral colors from your active Emacs theme faces. Use `agent-shell-mermaid-theme` to override semantic colors across all backends (`pele`, `pelers`, and `mmdc`):
 
 ```elisp
-(setq agent-shell-mermaid-pele-theme
-      '(("--pele-surface"     . "#edf2ff")
-        ("--pele-surface-alt" . "#e0e7ff")
-        ("--pele-border"      . "#5b7bd5")
-        ("--pele-accent"      . "#3548cf")))
+(setq agent-shell-mermaid-theme
+      '((:surface     . "#edf2ff")
+        (:surface-alt . "#e0e7ff")
+        (:border      . "#5b7bd5")
+        (:line        . "#3548cf")
+        (:accent      . "#3548cf")))
 ```
 
-To color different flowchart shapes automatically (while still letting explicit Mermaid `classDef`/`style` directives override them):
+For SVG backends, you can also inject custom `<style>` rules via `agent-shell-mermaid-svg-css` (e.g. to color flowchart shapes differently while still letting explicit Mermaid `classDef`/`style` directives win):
 
 ```elisp
-(setq agent-shell-mermaid-pele-css
+(setq agent-shell-mermaid-svg-css
       ".pele-shape-stadium rect, .pele-shape-stadium path { fill: #dbeafe; stroke: #2563eb; }
 .pele-shape-stadium text { fill: #1e3a8a; }
 .pele-shape-diam polygon, .pele-shape-diam path { fill: #fef3c7; stroke: #d97706; }
