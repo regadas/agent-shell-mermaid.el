@@ -82,6 +82,21 @@ Interactive commands:
 | `agent-shell-mermaid-async` | `t` | Render uncached diagrams asynchronously |
 | `agent-shell-mermaid-cache-directory` | `nil` | Custom cache directory (defaults to temp dir) |
 | `agent-shell-mermaid-fence-languages` | `'("mermaid")` | Fence language tags to render |
+| `agent-shell-mermaid-pele-theme` | `nil` | Alist of `--pele-*` CSS variable overrides merged over Emacs theme faces |
+
+### Customizing Pele colors
+
+By default, Pele structural diagrams inherit neutral colors from your active Emacs theme faces. To override any [Pele theme variable](https://pele.run/theming) (surfaces, borders, lines, accents, or `--pele-series-1`..`8`):
+
+```elisp
+(setq agent-shell-mermaid-pele-theme
+      '(("--pele-surface"     . "#edf2ff")
+        ("--pele-surface-alt" . "#e0e7ff")
+        ("--pele-border"      . "#5b7bd5")
+        ("--pele-accent"      . "#3548cf")))
+```
+
+Run `M-x agent-shell-mermaid-refresh` to re-render existing diagrams in the current buffer.
 
 ## License
 

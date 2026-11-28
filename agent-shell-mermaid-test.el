@@ -18,24 +18,31 @@
          (delete-directory agent-shell-mermaid-cache-directory t)))))
 
 (ert-deftest agent-shell-mermaid-test-inline-pele-svg ()
-  "Pele CSS vars, fallbacks, color-mix, and `rx' styles are inlined for librsvg."
-  (let* ((vars '(("--_bg" . "#ffffff")
-                 ("--_fg" . "#000000")
-                 ("--_s"  . "#f2f2f2")
-                 ("--_a"  . "#e6e6e6")
-                 ("--_b"  . "#9f9f9f")
-                 ("--_r"  . "4px")))
-         (raw "<svg style=\"--_bg:var(--pele-bg,#fff);font-family:var(--pele-font,sans-serif)\" fill=\"var(--_fg)\"><rect fill=\"var(--_s)\" stroke=\"var(--_b)\" style=\"rx:var(--_r)\"/><rect style=\"rx:var(--_r);opacity:0.5\" fill=\"color-mix(in srgb,var(--_a) 50%,var(--_bg))\"/><path fill=\"var(--pele-series-1,#4c78a8)\"/></svg>")
+  "Pele CSS vars, user overrides, color-mix, and `rx' styles are inlined."
+  (let* ((agent-shell-mermaid-pele-theme
+          '(("--pele-surface"  . "#dbeafe")
+            ("--pele-series-1" . "#ff0055")))
+         (vars (append agent-shell-mermaid-pele-theme
+                       '(("--pele-bg"          . "#ffffff")
+                         ("--pele-fg"          . "#000000")
+                         ("--pele-surface"     . "#f2f2f2")
+                         ("--pele-surface-alt" . "#e6e6e6")
+                         ("--pele-border"      . "#9f9f9f")
+                         ("--pele-radius"      . "4px"))))
+         (raw "<svg style=\"--_bg:var(--pele-bg,#fff);font-family:var(--pele-font,sans-serif)\" fill=\"var(--_fg)\"><rect fill=\"var(--_s)\" stroke=\"var(--_b)\" style=\"rx:var(--_r)\"/><rect style=\"rx:var(--_r);opacity:0.5\" fill=\"color-mix(in srgb,var(--_a) 50%,var(--_bg))\"/><path fill=\"var(--pele-series-1,#4c78a8)\"/><path fill=\"var(--pele-series-2,#f58518)\"/></svg>")
          (out (agent-shell-mermaid--inline-pele-svg raw vars)))
     (should-not (string-match-p "var(--" out))
     (should-not (string-match-p "color-mix(" out))
     (should (string-match-p "fill=\"#000000\"" out))
-    (should (string-match-p "fill=\"#f2f2f2\"" out))
+    ;; User override wins over base surface and series-1 fallback
+    (should (string-match-p "fill=\"#dbeafe\"" out))
+    (should (string-match-p "fill=\"#ff0055\"" out))
+    ;; Non-overridden series-2 keeps Pele default fallback
+    (should (string-match-p "fill=\"#f58518\"" out))
     (should (string-match-p "stroke=\"#9f9f9f\"" out))
     (should (string-match-p " rx=\"4\"/>" out))
     (should (string-match-p " rx=\"4\" style=\"opacity:0.5\"" out))
-    (should (string-match-p "fill=\"#e6e6e6\"" out))
-    (should (string-match-p "fill=\"#4c78a8\"" out))))
+    (should (string-match-p "fill=\"#e6e6e6\"" out))))
 
 (ert-deftest agent-shell-mermaid-test-resolve-backend ()
   "Backend auto-detection prefers pele, then pelers, then mmdc."

@@ -117,6 +117,37 @@ When nil, defaults to an `agent-shell-mermaid' subdirectory under
   :type '(repeat string)
   :group 'agent-shell-mermaid)
 
+(defcustom agent-shell-mermaid-pele-theme nil
+  "Alist of Pele CSS variable overrides merged over active Emacs theme faces.
+Keys are Pele CSS variable names (see https://pele.run/theming), such as
+`\"--pele-surface\"', `\"--pele-surface-alt\"', `\"--pele-border\"',
+`\"--pele-line\"', `\"--pele-accent\"', `\"--pele-critical\"', or
+`\"--pele-series-1\"' through `\"--pele-series-8\"'.  Values are CSS
+strings (e.g. `#rrggbb' colors).
+
+Example:
+  \\='((\"--pele-surface\" . \"#edf2ff\")
+    (\"--pele-border\"  . \"#5b7bd5\")
+    (\"--pele-accent\"  . \"#3548cf\"))"
+  :type '(alist :key-type string :value-type string)
+  :group 'agent-shell-mermaid)
+
+(defconst agent-shell-mermaid--pele-aliases
+  '(("--_bg" . "--pele-bg")
+    ("--_fg" . "--pele-fg")
+    ("--_l"  . "--pele-line")
+    ("--_m"  . "--pele-muted")
+    ("--_s"  . "--pele-surface")
+    ("--_a"  . "--pele-surface-alt")
+    ("--_b"  . "--pele-border")
+    ("--_c"  . "--pele-accent")
+    ("--_r"  . "--pele-radius")
+    ("--_fm" . "--pele-font-mono")
+    ("--_w"  . "--pele-bold-weight")
+    ("--_hw" . "--pele-heading-weight")
+    ("--_tw" . "--pele-title-weight"))
+  "Mapping from Pele internal shorthand CSS vars to public `--pele-*' names.")
+
 (defconst agent-shell-mermaid--rear-nonsticky
   '(display keymap pointer help-echo
     agent-shell-markdown-frozen
@@ -173,30 +204,36 @@ When nil, defaults to an `agent-shell-mermaid' subdirectory under
        0.5)))
 
 (defun agent-shell-mermaid--theme-vars ()
-  "Return Pele CSS variable overrides derived from the active Emacs theme."
-  (let ((fg (agent-shell-mermaid--face-color 'default :foreground "#1f1f1f")))
-    `(("--_bg" . ,(agent-shell-mermaid--face-color 'default :background "#ffffff"))
-      ("--_fg" . ,fg)
-      ("--_l"  . ,fg)
-      ("--_m"  . ,(agent-shell-mermaid--face-color 'shadow :foreground "#6e6e6e"))
-      ("--_s"  . ,(agent-shell-mermaid--face-color 'org-block :background "#f3f3f3"))
-      ("--_a"  . ,(agent-shell-mermaid--face-color 'mode-line-inactive :background "#e6e6e6"))
-      ("--_b"  . ,(agent-shell-mermaid--face-color 'vertical-border :foreground "#8a8a8a"))
-      ("--_c"  . ,(agent-shell-mermaid--face-color 'link :foreground "#5b7bd5"))
-      ("--_r"  . "4px")
-      ("--_fm" . "monospace")
-      ("--_w"  . "bold")
-      ("--_hw" . "bold")
-      ("--_tw" . "bold"))))
+  "Return Pele `--pele-*' variable alist from Emacs faces and user overrides."
+  (let* ((fg (agent-shell-mermaid--face-color 'default :foreground "#1f1f1f"))
+         (base `(("--pele-bg"             . ,(agent-shell-mermaid--face-color 'default :background "#ffffff"))
+                 ("--pele-fg"             . ,fg)
+                 ("--pele-line"           . ,fg)
+                 ("--pele-muted"          . ,(agent-shell-mermaid--face-color 'shadow :foreground "#6e6e6e"))
+                 ("--pele-surface"        . ,(agent-shell-mermaid--face-color 'org-block :background "#f3f3f3"))
+                 ("--pele-surface-alt"    . ,(agent-shell-mermaid--face-color 'mode-line-inactive :background "#e6e6e6"))
+                 ("--pele-border"         . ,(agent-shell-mermaid--face-color 'vertical-border :foreground "#8a8a8a"))
+                 ("--pele-accent"         . ,(agent-shell-mermaid--face-color 'link :foreground "#5b7bd5"))
+                 ("--pele-radius"         . "4px")
+                 ("--pele-font-mono"      . "monospace")
+                 ("--pele-bold-weight"    . "bold")
+                 ("--pele-heading-weight" . "bold")
+                 ("--pele-title-weight"   . "bold"))))
+    (append agent-shell-mermaid-pele-theme base)))
 
 (defun agent-shell-mermaid--inline-pele-svg (svg vars)
   "Resolve Pele CSS custom properties and `rx' styles in SVG for librsvg.
-VARS is an alist of `(CSS-VAR . VALUE)' entries as returned by
+VARS is an alist of `(\"--pele-*\" . VALUE)' entries as returned by
 `agent-shell-mermaid--theme-vars'."
   (setq svg (replace-regexp-in-string
-             "var(--pele-[a-z0-9-]+,\\([^)]+\\))" "\\1" svg t))
-  (dolist (pair vars)
-    (setq svg (string-replace (concat "var(" (car pair) ")") (cdr pair) svg)))
+             "var(\\(--pele-[a-z0-9-]+\\),\\([^)]+\\))"
+             (lambda (match)
+               (or (cdr (assoc (match-string 1 match) vars))
+                   (match-string 2 match)))
+             svg t t))
+  (dolist (alias agent-shell-mermaid--pele-aliases)
+    (when-let* ((val (cdr (assoc (cdr alias) vars))))
+      (setq svg (string-replace (concat "var(" (car alias) ")") val svg))))
   (setq svg (replace-regexp-in-string
              "color-mix(in srgb,\\([^, ]+\\) [0-9.]+%,[^)]+)" "\\1" svg t))
   (setq svg (replace-regexp-in-string
