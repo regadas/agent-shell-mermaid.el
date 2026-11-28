@@ -132,6 +132,16 @@ Example:
   :type '(alist :key-type string :value-type string)
   :group 'agent-shell-mermaid)
 
+(defcustom agent-shell-mermaid-pele-css nil
+  "Optional CSS string injected into a `<style>' block in Pele SVGs.
+Useful for styling Pele element and shape classes (e.g. `.pele-shape-diam',
+`.pele-shape-stadium', `.pele-shape-cyl', `.pele-shape-circle') with
+distinct colors while still letting explicit Mermaid `classDef'/`style'
+inline attributes win via CSS specificity."
+  :type '(choice (const :tag "None" nil)
+                 (string :tag "CSS rules"))
+  :group 'agent-shell-mermaid)
+
 (defconst agent-shell-mermaid--pele-aliases
   '(("--_bg" . "--pele-bg")
     ("--_fg" . "--pele-fg")
@@ -238,8 +248,15 @@ VARS is an alist of `(\"--pele-*\" . VALUE)' entries as returned by
              "color-mix(in srgb,\\([^, ]+\\) [0-9.]+%,[^)]+)" "\\1" svg t))
   (setq svg (replace-regexp-in-string
              " style=\"rx:\\([0-9.]+\\)\\(?:px\\)?\"" " rx=\"\\1\"" svg t))
-  (replace-regexp-in-string
-   " style=\"rx:\\([0-9.]+\\)\\(?:px\\)?;" " rx=\"\\1\" style=\"" svg t))
+  (setq svg (replace-regexp-in-string
+             " style=\"rx:\\([0-9.]+\\)\\(?:px\\)?;" " rx=\"\\1\" style=\"" svg t))
+  (if (and (stringp agent-shell-mermaid-pele-css)
+           (not (string-blank-p agent-shell-mermaid-pele-css))
+           (string-match "<svg[^>]*>" svg))
+      (concat (substring svg 0 (match-end 0))
+              "<style>" agent-shell-mermaid-pele-css "</style>"
+              (substring svg (match-end 0)))
+    svg))
 
 (defun agent-shell-mermaid--cache-file (backend body theme-key)
   "Return the cache file path for BACKEND, BODY, and THEME-KEY."
@@ -478,7 +495,9 @@ non-nil, ignore any existing cached image."
               ((image-type-available-p (agent-shell-mermaid--backend-image-type backend))))
     (let* ((vars (when (memq backend '(pele pelers))
                    (agent-shell-mermaid--theme-vars)))
-           (theme-key (or vars (if (agent-shell-mermaid--dark-theme-p) 'dark 'light)))
+           (theme-key (if vars
+                          (cons vars agent-shell-mermaid-pele-css)
+                        (if (agent-shell-mermaid--dark-theme-p) 'dark 'light)))
            (file (agent-shell-mermaid--cache-file backend body theme-key))
            (use-async (and agent-shell-mermaid-async
                            (not force-sync)

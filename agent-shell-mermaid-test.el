@@ -22,6 +22,8 @@
   (let* ((agent-shell-mermaid-pele-theme
           '(("--pele-surface"  . "#dbeafe")
             ("--pele-series-1" . "#ff0055")))
+         (agent-shell-mermaid-pele-css
+          ".pele-shape-diam polygon { fill: #fef3c7; }")
          (vars (append agent-shell-mermaid-pele-theme
                        '(("--pele-bg"          . "#ffffff")
                          ("--pele-fg"          . "#000000")
@@ -42,7 +44,8 @@
     (should (string-match-p "stroke=\"#9f9f9f\"" out))
     (should (string-match-p " rx=\"4\"/>" out))
     (should (string-match-p " rx=\"4\" style=\"opacity:0.5\"" out))
-    (should (string-match-p "fill=\"#e6e6e6\"" out))))
+    (should (string-match-p "fill=\"#e6e6e6\"" out))
+    (should (string-match-p "<style>\\.pele-shape-diam polygon { fill: #fef3c7; }</style>" out))))
 
 (ert-deftest agent-shell-mermaid-test-resolve-backend ()
   "Backend auto-detection prefers pele, then pelers, then mmdc."

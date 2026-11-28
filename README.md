@@ -83,6 +83,7 @@ Interactive commands:
 | `agent-shell-mermaid-cache-directory` | `nil` | Custom cache directory (defaults to temp dir) |
 | `agent-shell-mermaid-fence-languages` | `'("mermaid")` | Fence language tags to render |
 | `agent-shell-mermaid-pele-theme` | `nil` | Alist of `--pele-*` CSS variable overrides merged over Emacs theme faces |
+| `agent-shell-mermaid-pele-css` | `nil` | Extra CSS rules injected as `<style>` in Pele SVGs (e.g. per-shape colors) |
 
 ### Customizing Pele colors
 
@@ -94,6 +95,20 @@ By default, Pele structural diagrams inherit neutral colors from your active Ema
         ("--pele-surface-alt" . "#e0e7ff")
         ("--pele-border"      . "#5b7bd5")
         ("--pele-accent"      . "#3548cf")))
+```
+
+To color different flowchart shapes automatically (while still letting explicit Mermaid `classDef`/`style` directives override them):
+
+```elisp
+(setq agent-shell-mermaid-pele-css
+      ".pele-shape-stadium rect, .pele-shape-stadium path { fill: #dbeafe; stroke: #2563eb; }
+.pele-shape-stadium text { fill: #1e3a8a; }
+.pele-shape-diam polygon, .pele-shape-diam path { fill: #fef3c7; stroke: #d97706; }
+.pele-shape-diam text { fill: #78350f; }
+.pele-shape-cyl path, .pele-shape-cyl rect { fill: #e0e7ff; stroke: #4338ca; }
+.pele-shape-cyl text { fill: #312e81; }
+.pele-shape-circle circle { fill: #dcfce7; stroke: #16a34a; }
+.pele-shape-circle text { fill: #14532d; }")
 ```
 
 Run `M-x agent-shell-mermaid-refresh` to re-render existing diagrams in the current buffer.
