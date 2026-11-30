@@ -26,10 +26,11 @@
 ;; Render fenced ```mermaid diagrams inline in `agent-shell' buffers via
 ;; `agent-shell-markdown-render-functions'.
 ;;
-;; Supports three CLI backends:
-;; - `pele'   — Obsidian's DOM-free Mermaid-to-SVG renderer (default).
-;; - `pelers' — Rust port of Pele.
-;; - `mmdc'   — Official `@mermaid-js/mermaid-cli' (outputs HiDPI PNG).
+;; Supports four backends:
+;; - `pele-el' — In-process `pele.el' Emacs package (optional, no CLI).
+;; - `pele'    — Obsidian's DOM-free Mermaid-to-SVG CLI renderer.
+;; - `pelers'  — Rust port of Pele.
+;; - `mmdc'    — Official `@mermaid-js/mermaid-cli' (outputs HiDPI PNG).
 ;;
 ;; Pele's SVG output relies on CSS custom properties (`var(--_*)') and
 ;; `style="rx:..."' that librsvg does not evaluate; this package inlines
@@ -54,6 +55,9 @@
 (declare-function agent-shell-markdown--style-source-blocks "agent-shell-markdown")
 (declare-function agent-shell-markdown--put-hint-sensor "agent-shell-markdown")
 (declare-function agent-shell-markdown--image-hint "agent-shell-markdown")
+(declare-function pele-render "pele")
+(declare-function pele-render-async "pele")
+(declare-function pele--ensure-module "pele")
 (defvar agent-shell-markdown-image-max-width)
 (defvar agent-shell-markdown-render-functions)
 
@@ -64,11 +68,13 @@
 
 (defcustom agent-shell-mermaid-backend 'auto
   "Backend used to render Mermaid diagrams.
-`auto' picks the first available executable in order: `pele',
+`auto' picks the first available backend in order: `pele-el' (if the
+optional `pele.el' package and its native module are installed), `pele',
 `pelers', then `mmdc'."
-  :type '(choice (const :tag "Auto-detect (pele, pelers, mmdc)" auto)
-                 (const :tag "Pele (SVG)" pele)
-                 (const :tag "Pelers (SVG)" pelers)
+  :type '(choice (const :tag "Auto-detect (pele-el, pele, pelers, mmdc)" auto)
+                 (const :tag "pele.el (in-process SVG)" pele-el)
+                 (const :tag "Pele CLI (SVG)" pele)
+                 (const :tag "Pelers CLI (SVG)" pelers)
                  (const :tag "mermaid-cli mmdc (PNG)" mmdc))
   :group 'agent-shell-mermaid)
 
@@ -126,8 +132,8 @@ Recognised keys: `:bg', `:fg', `:muted', `:line', `:surface',
 \(typically `#rrggbb' colors), except `:series' which is a list of
 strings.
 
-Applies to all backends: mapped to CSS variables for `pele'/`pelers' and
-to Mermaid `themeVariables' for `mmdc'.
+Applies to all backends: mapped to CSS variables for `pele-el', `pele',
+and `pelers', and to Mermaid `themeVariables' for `mmdc'.
 
 Example:
   \\='((:surface     . \"#edf2ff\")
@@ -140,9 +146,9 @@ Example:
 
 (defcustom agent-shell-mermaid-svg-css nil
   "Optional CSS string injected as a `<style>' block into rendered SVGs.
-Applies to SVG backends (`pele' and `pelers') and lets you style diagram
-element classes (e.g. per-shape colors) while explicit Mermaid
-`classDef'/`style' inline attributes still take precedence."
+Applies to SVG backends (`pele-el', `pele', and `pelers') and lets you
+style diagram element classes (e.g. per-shape colors) while explicit
+Mermaid `classDef'/`style' inline attributes still take precedence."
   :type '(choice (const :tag "None" nil)
                  (string :tag "CSS rules"))
   :group 'agent-shell-mermaid)
@@ -198,15 +204,38 @@ element classes (e.g. per-shape colors) while explicit Mermaid
     ('pelers agent-shell-mermaid-pelers-program)
     ('mmdc agent-shell-mermaid-mmdc-program)))
 
+(defun agent-shell-mermaid--pele-el-available-p ()
+  "Return non-nil when optional `pele.el' is installed and ready to render."
+  ;; shortcut: calls private `pele--ensure-module' when present so auto-detect
+  ;; falls through to CLI backends if `pele.el' lacks its native module; upgrade
+  ;; once `pele.el' exposes a public availability predicate.
+  (condition-case nil
+      (let ((inhibit-interaction t))
+        (and module-file-suffix
+             (require 'pele nil t)
+             (fboundp 'pele-render)
+             (fboundp 'pele-render-async)
+             (or (featurep 'pele-native)
+                 (not (fboundp 'pele--ensure-module))
+                 (progn
+                   (pele--ensure-module)
+                   (featurep 'pele-native)))))
+    (error nil)))
+
 (defun agent-shell-mermaid--resolve-backend ()
-  "Return `(BACKEND . EXECUTABLE)' for the active backend, or nil."
+  "Return `(BACKEND . TARGET)' for the active backend, or nil.
+TARGET is the executable path for CLI backends, or `pele' for `pele-el'."
   (let ((candidates (if (eq agent-shell-mermaid-backend 'auto)
-                        '(pele pelers mmdc)
+                        '(pele-el pele pelers mmdc)
                       (list agent-shell-mermaid-backend))))
-    (cl-loop for backend in candidates
-             for prog = (agent-shell-mermaid--program-for backend)
-             for exe = (and (stringp prog) (executable-find prog))
-             when exe return (cons backend exe))))
+    (cl-some (lambda (backend)
+               (if (eq backend 'pele-el)
+                   (and (agent-shell-mermaid--pele-el-available-p)
+                        '(pele-el . pele))
+                 (let* ((prog (agent-shell-mermaid--program-for backend))
+                        (exe (and (stringp prog) (executable-find prog))))
+                   (and exe (cons backend exe)))))
+             candidates)))
 
 (defun agent-shell-mermaid--backend-image-type (backend)
   "Return the Emacs image type symbol produced by BACKEND."
@@ -245,12 +274,9 @@ element classes (e.g. per-shape colors) while explicit Mermaid
                  (:radius      . "4px"))))
     (append agent-shell-mermaid-theme base)))
 
-(defun agent-shell-mermaid--pele-vars (theme)
-  "Translate semantic THEME alist into Pele `--pele-*' CSS variable entries."
-  (let ((vars '(("--pele-font-mono"      . "monospace")
-                ("--pele-bold-weight"    . "bold")
-                ("--pele-heading-weight" . "bold")
-                ("--pele-title-weight"   . "bold"))))
+(defun agent-shell-mermaid--pele-el-theme (theme)
+  "Translate semantic THEME alist into `--pele-*' color/radius entries."
+  (let ((vars nil))
     (dolist (pair agent-shell-mermaid--theme-to-pele)
       (when-let* ((val (alist-get (car pair) theme)))
         (push (cons (cdr pair) val) vars)))
@@ -259,6 +285,14 @@ element classes (e.g. per-shape colors) while explicit Mermaid
                for idx from 1 to 8
                do (push (cons (format "--pele-series-%d" idx) color) vars)))
     vars))
+
+(defun agent-shell-mermaid--pele-vars (theme)
+  "Translate semantic THEME alist into Pele `--pele-*' CSS variable entries."
+  (append (agent-shell-mermaid--pele-el-theme theme)
+          '(("--pele-font-mono"      . "monospace")
+            ("--pele-bold-weight"    . "bold")
+            ("--pele-heading-weight" . "bold")
+            ("--pele-title-weight"   . "bold"))))
 
 (defun agent-shell-mermaid--inline-pele-svg (svg theme)
   "Resolve Pele CSS custom properties, `rx' styles, and SVG CSS in SVG.
@@ -350,6 +384,18 @@ When CONFIG-FILE is non-nil, pass it via `-c' instead of `-t'."
   "Synchronously render Mermaid BODY with BACKEND (EXE) into FILE.
 THEME is the semantic theme alist.  Return FILE on success, or nil."
   (pcase backend
+    ('pele-el
+     (when-let* ((res (condition-case nil
+                          (pele-render body
+                                       (list :theme (agent-shell-mermaid--pele-el-theme theme)))
+                        (error nil)))
+                 ((plist-get res :ok))
+                 (svg (plist-get res :svg))
+                 ((and (stringp svg) (string-prefix-p "<svg" (string-trim-left svg)))))
+       (agent-shell-mermaid--write-atomic
+        (agent-shell-mermaid--inline-pele-svg svg theme)
+        file)
+       file))
     ((or 'pele 'pelers)
      (let ((svg (with-temp-buffer
                   (insert body)
@@ -391,6 +437,23 @@ THEME is the semantic theme alist.  Return FILE on success, or nil."
   "Asynchronously render Mermaid BODY with BACKEND (EXE) into FILE.
 THEME is the semantic theme alist.  Calls CALLBACK with FILE on success or nil."
   (pcase backend
+    ('pele-el
+     (condition-case nil
+         (pele-render-async
+          body
+          (lambda (res)
+            (let ((result nil)
+                  (svg (plist-get res :svg)))
+              (when (and (plist-get res :ok)
+                         (stringp svg)
+                         (string-prefix-p "<svg" (string-trim-left svg)))
+                (agent-shell-mermaid--write-atomic
+                 (agent-shell-mermaid--inline-pele-svg svg theme)
+                 file)
+                (setq result file))
+              (funcall callback result)))
+          (list :theme (agent-shell-mermaid--pele-el-theme theme)))
+       (error (funcall callback nil))))
     ((or 'pele 'pelers)
      (let* ((out-buf (generate-new-buffer " *agent-shell-mermaid-out*"))
             (err-buf (generate-new-buffer " *agent-shell-mermaid-err*"))
@@ -558,7 +621,7 @@ non-nil, ignore any existing cached image."
               (exe (cdr resolved))
               ((image-type-available-p (agent-shell-mermaid--backend-image-type backend))))
     (let* ((theme (agent-shell-mermaid--theme))
-           (theme-key (if (memq backend '(pele pelers))
+           (theme-key (if (memq backend '(pele-el pele pelers))
                           (cons theme agent-shell-mermaid-svg-css)
                         (cons (if (agent-shell-mermaid--dark-theme-p) 'dark 'light)
                               agent-shell-mermaid-theme)))

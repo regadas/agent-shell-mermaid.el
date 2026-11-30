@@ -58,11 +58,13 @@
       (should (equal (alist-get 'git1 tv) "#00aa88")))))
 
 (ert-deftest agent-shell-mermaid-test-resolve-backend ()
-  "Backend auto-detection prefers pele, then pelers, then mmdc."
+  "Backend auto-detection prefers pele-el, then pele, pelers, and mmdc."
   (cl-letf (((symbol-function 'executable-find)
              (lambda (cmd)
                (when (member cmd '("pelers" "mmdc"))
-                 (concat "/usr/bin/" cmd)))))
+                 (concat "/usr/bin/" cmd))))
+            ((symbol-function 'agent-shell-mermaid--pele-el-available-p)
+             (lambda () nil)))
     (let ((agent-shell-mermaid-backend 'auto))
       (should (equal (agent-shell-mermaid--resolve-backend)
                      '(pelers . "/usr/bin/pelers"))))
@@ -70,7 +72,73 @@
       (should (equal (agent-shell-mermaid--resolve-backend)
                      '(mmdc . "/usr/bin/mmdc"))))
     (let ((agent-shell-mermaid-backend 'pele))
-      (should-not (agent-shell-mermaid--resolve-backend)))))
+      (should-not (agent-shell-mermaid--resolve-backend)))
+    (let ((agent-shell-mermaid-backend 'pele-el))
+      (should-not (agent-shell-mermaid--resolve-backend))))
+  (cl-letf (((symbol-function 'executable-find)
+             (lambda (cmd) (concat "/usr/bin/" cmd)))
+            ((symbol-function 'agent-shell-mermaid--pele-el-available-p)
+             (lambda () t)))
+    (let ((agent-shell-mermaid-backend 'auto))
+      (should (equal (agent-shell-mermaid--resolve-backend)
+                     '(pele-el . pele))))))
+
+(ert-deftest agent-shell-mermaid-test-pele-el-backend ()
+  "The optional `pele-el' backend renders sync/async and handles errors."
+  (agent-shell-mermaid-test--with-temp-cache
+    (let* ((theme '((:bg . "#ffffff") (:fg . "#111111") (:surface . "#eeeeee")))
+           (agent-shell-mermaid-svg-css ".node rect { fill: #dbeafe; }")
+           (sync-file (expand-file-name "sync.svg" agent-shell-mermaid-cache-directory))
+           (async-file (expand-file-name "async.svg" agent-shell-mermaid-cache-directory))
+           (seen-opts nil))
+      (cl-letf (((symbol-function 'pele-render)
+                 (lambda (source &optional opts)
+                   (setq seen-opts opts)
+                   (if (string-match-p "invalid" source)
+                       (error "Pele error")
+                     (list :ok t :svg "<svg><g class=\"node\"><rect/></g></svg>"))))
+                ((symbol-function 'pele-render-async)
+                 (lambda (source cb &optional opts)
+                   (setq seen-opts opts)
+                   (cond
+                    ((string-match-p "throw" source) (error "No module"))
+                    ((string-match-p "invalid" source)
+                     (funcall cb '(:ok nil :error (:message "bad"))))
+                    (t
+                     (funcall cb '(:ok t :svg "<svg><rect/></svg>")))))))
+        ;; Sync success: passes `--pele-*' theme without overriding font-mono and injects CSS
+        (should (equal (agent-shell-mermaid--render-sync
+                        'pele-el 'pele "flowchart LR\nA-->B" theme sync-file)
+                       sync-file))
+        (let ((theme-alist (plist-get seen-opts :theme)))
+          (should (equal (cdr (assoc "--pele-bg" theme-alist)) "#ffffff"))
+          (should-not (assoc "--pele-font-mono" theme-alist)))
+        (with-temp-buffer
+          (insert-file-contents sync-file)
+          (should (string-match-p "<style>\\.node rect { fill: #dbeafe; }</style>"
+                                  (buffer-string))))
+        ;; Sync failure returns nil
+        (should-not (agent-shell-mermaid--render-sync
+                     'pele-el 'pele "invalid" theme sync-file))
+        ;; Async success
+        (let (got)
+          (agent-shell-mermaid--render-async
+           'pele-el 'pele "flowchart LR\nA-->B" theme async-file
+           (lambda (f) (setq got f)))
+          (should (equal got async-file))
+          (should (file-exists-p async-file)))
+        ;; Async invalid diagram -> callback gets nil
+        (let ((got :unset))
+          (agent-shell-mermaid--render-async
+           'pele-el 'pele "invalid" theme async-file
+           (lambda (f) (setq got f)))
+          (should-not got))
+        ;; Async synchronous error (e.g. missing native module) -> callback gets nil
+        (let ((got :unset))
+          (agent-shell-mermaid--render-async
+           'pele-el 'pele "throw" theme async-file
+           (lambda (f) (setq got f)))
+          (should-not got))))))
 
 (ert-deftest agent-shell-mermaid-test-sync-render-and-toggle ()
   "Completed mermaid block renders, round-trips markdown, and toggles source."

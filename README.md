@@ -4,7 +4,7 @@ Render fenced ```` ```mermaid ```` diagrams inline in [`agent-shell`](https://gi
 
 ## Features
 
-- **Fast, DOM-free SVG via [Pele](https://github.com/obsidianmd/pele)** (Obsidian's Mermaid renderer) or [`pelers`](https://github.com/farhnkrnapratma/pelers), with fallback support for `@mermaid-js/mermaid-cli` (`mmdc`).
+- **Fast, DOM-free SVG via [Pele](https://github.com/obsidianmd/pele)** (in-process via optional [`pele.el`](https://github.com/LuciusChen/pele.el), or the `pele` / [`pelers`](https://github.com/farhnkrnapratma/pelers) CLIs), with fallback support for `@mermaid-js/mermaid-cli` (`mmdc`).
 - **Theme-aware** — inlines Pele's CSS variables from your active Emacs theme faces (`default`, `shadow`, `org-block`, `mode-line-inactive`, `vertical-border`, `link`) so SVGs render cleanly in `librsvg` in both light and dark themes.
 - **Async + disk-cached** — uncached diagrams render asynchronously so Emacs never blocks during streaming; repeats load instantly from disk.
 - **Source-preserving** — keeps the original Markdown fences under the image so copying (`agent-shell-copy-as-markdown`), saving, and toggling source (`s`) round-trip cleanly.
@@ -16,6 +16,7 @@ Render fenced ```` ```mermaid ```` diagrams inline in [`agent-shell`](https://gi
 - Emacs 29.1+ built with SVG support (for `pele`/`pelers`) or PNG support (for `mmdc`)
 - [`agent-shell`](https://github.com/xenodium/agent-shell) 0.63+ (provides `agent-shell-markdown-render-functions`)
 - One of:
+  - [`pele.el`](https://github.com/LuciusChen/pele.el) (optional Emacs package with built-in native renderer — auto-detected when installed, not required)
   - [`pele`](https://github.com/obsidianmd/pele) CLI (reads Mermaid from stdin, writes SVG to stdout)
   - [`pelers`](https://github.com/farhnkrnapratma/pelers) CLI
   - [`mmdc`](https://github.com/mermaid-js/mermaid-cli) (`@mermaid-js/mermaid-cli`, outputs HiDPI PNG)
@@ -73,7 +74,7 @@ Interactive commands:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `agent-shell-mermaid-backend` | `'auto` | `'auto` (`pele` → `pelers` → `mmdc`), `'pele`, `'pelers`, or `'mmdc` |
+| `agent-shell-mermaid-backend` | `'auto` | `'auto` (`pele-el` → `pele` → `pelers` → `mmdc`), `'pele-el`, `'pele`, `'pelers`, or `'mmdc` |
 | `agent-shell-mermaid-pele-program` | `"pele"` | Path/name of the `pele` executable |
 | `agent-shell-mermaid-pelers-program` | `"pelers"` | Path/name of the `pelers` executable |
 | `agent-shell-mermaid-mmdc-program` | `"mmdc"` | Path/name of the `mmdc` executable |
