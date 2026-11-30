@@ -113,8 +113,8 @@ always render synchronously so the returned string carries the image."
 
 (defcustom agent-shell-mermaid-cache-directory nil
   "Directory used to cache rendered Mermaid images.
-When nil, defaults to an `agent-shell-mermaid' subdirectory under
-`temporary-file-directory'."
+When nil, defaults to a per-user `agent-shell-mermaid-<uid>' subdirectory
+under `temporary-file-directory'."
   :type '(choice (const :tag "Default temp directory" nil)
                  (directory :tag "Custom directory"))
   :group 'agent-shell-mermaid)
@@ -187,15 +187,41 @@ Mermaid `classDef'/`style' inline attributes still take precedence."
     agent-shell-markdown-frozen
     agent-shell-markdown-image-width-ratio
     agent-shell-markdown-image-window-width
-    agent-shell-mermaid-body)
+    agent-shell-mermaid-body
+    agent-shell-mermaid-render-id)
   "Text properties marked rear-nonsticky on rendered Mermaid spans.")
+
+(defvar agent-shell-mermaid--render-seq 0
+  "Monotonic counter for Mermaid block render tokens.")
 
 ;;; Cache and backend resolution
 
 (defun agent-shell-mermaid--cache-dir ()
   "Return the cache directory path for rendered Mermaid images."
   (or agent-shell-mermaid-cache-directory
-      (expand-file-name "agent-shell-mermaid" temporary-file-directory)))
+      (expand-file-name (format "agent-shell-mermaid-%d" (user-uid))
+                        temporary-file-directory)))
+
+(defun agent-shell-mermaid--ensure-cache-dir (dir)
+  "Ensure cache directory DIR exists and is safe to use.
+When using the default temp cache directory, require a real directory
+owned by the current user with `#o700' permissions."
+  (let ((target (directory-file-name dir)))
+    (unless (or (file-exists-p target) (file-symlink-p target))
+      (with-file-modes #o700
+        (make-directory target t)))
+    (if (null agent-shell-mermaid-cache-directory)
+        (let ((attrs (file-attributes target 'integer)))
+          (unless (and attrs (eq (file-attribute-type attrs) t))
+            (error "Unsafe Mermaid cache directory: %s" target))
+          (unless (memq system-type '(windows-nt ms-dos))
+            (unless (eql (file-attribute-user-id attrs) (user-uid))
+              (error "Mermaid cache directory not owned by current user: %s" target))
+            (let ((modes (file-modes target)))
+              (when (and modes (/= (logand modes #o077) 0))
+                (set-file-modes target #o700)))))
+      (unless (file-directory-p target)
+        (error "Mermaid cache path is not a directory: %s" target)))))
 
 (defun agent-shell-mermaid--program-for (backend)
   "Return the configured executable string for BACKEND."
@@ -245,7 +271,7 @@ TARGET is the executable path for CLI backends, or `pele' for `pele-el'."
 
 (defun agent-shell-mermaid--face-color (face attr fallback)
   "Return FACE's ATTR color as `#rrggbb', or FALLBACK."
-  (let* ((val (face-attribute face attr nil t))
+  (let* ((val (and (facep face) (face-attribute face attr nil t)))
          (rgb (and (stringp val) (color-name-to-rgb val))))
     (if rgb
         (apply #'color-rgb-to-hex (append rgb '(2)))
@@ -335,16 +361,26 @@ THEME is a semantic theme alist as returned by `agent-shell-mermaid--theme'."
 
 (defun agent-shell-mermaid--write-atomic (content file)
   "Write UTF-8 CONTENT to FILE atomically via a temporary sibling file."
-  (let* ((dir (file-name-directory file))
-         (_ (make-directory dir t))
-         (tmp (make-temp-file (expand-file-name ".tmp-" dir))))
-    (unwind-protect
-        (progn
-          (let ((coding-system-for-write 'utf-8-unix))
-            (write-region content nil tmp nil 'silent))
-          (rename-file tmp file t))
-      (when (file-exists-p tmp)
-        (ignore-errors (delete-file tmp))))))
+  (let ((dir (file-name-directory file)))
+    (agent-shell-mermaid--ensure-cache-dir dir)
+    (let ((tmp (make-temp-file (expand-file-name ".tmp-" dir))))
+      (unwind-protect
+          (progn
+            (let ((coding-system-for-write 'utf-8-unix))
+              (write-region content nil tmp nil 'silent))
+            (rename-file tmp file t))
+        (when (file-exists-p tmp)
+          (ignore-errors (delete-file tmp)))))))
+
+(defun agent-shell-mermaid--save-pele-svg (svg theme file)
+  "Inline THEME into SVG and atomically write it to FILE.
+Return FILE when SVG starts with `<svg', or nil."
+  (when (and (stringp svg)
+             (string-prefix-p "<svg" (string-trim-left svg)))
+    (agent-shell-mermaid--write-atomic
+     (agent-shell-mermaid--inline-pele-svg svg theme)
+     file)
+    file))
 
 ;;; Backend execution (sync and async)
 
@@ -380,146 +416,201 @@ When CONFIG-FILE is non-nil, pass it via `-c' instead of `-t'."
             (list "-t" (if (agent-shell-mermaid--dark-theme-p) "dark" "default")))
           agent-shell-mermaid-mmdc-extra-args))
 
+(defun agent-shell-mermaid--mmdc-cleanup (files)
+  "Delete existing temporary files in FILES, ignoring errors."
+  (dolist (f files)
+    (ignore-errors
+      (when (and f (file-exists-p f))
+        (delete-file f)))))
+
+(defun agent-shell-mermaid--mmdc-prepare (dir body theme)
+  "Create and populate `mmdc' temporary files in DIR for BODY and THEME.
+Return a list `(IN-FILE OUT-FILE CFG-FILE)', where CFG-FILE may be nil.
+Delete any created files if preparation signals an error."
+  (agent-shell-mermaid--ensure-cache-dir dir)
+  (let ((in-file nil)
+        (out-file nil)
+        (cfg-file nil)
+        (ok nil))
+    (unwind-protect
+        (let ((cfg-json (agent-shell-mermaid--mmdc-config-json theme)))
+          (setq in-file (make-temp-file (expand-file-name ".in-" dir) nil ".mmd")
+                out-file (make-temp-file (expand-file-name ".out-" dir) nil ".png")
+                cfg-file (when cfg-json
+                           (make-temp-file (expand-file-name ".cfg-" dir) nil ".json")))
+          (let ((coding-system-for-write 'utf-8-unix))
+            (write-region body nil in-file nil 'silent)
+            (when cfg-file
+              (write-region cfg-json nil cfg-file nil 'silent)))
+          (setq ok t)
+          (list in-file out-file cfg-file))
+      (unless ok
+        (agent-shell-mermaid--mmdc-cleanup (list in-file out-file cfg-file))))))
+
 (defun agent-shell-mermaid--render-sync (backend exe body theme file)
   "Synchronously render Mermaid BODY with BACKEND (EXE) into FILE.
 THEME is the semantic theme alist.  Return FILE on success, or nil."
-  (pcase backend
-    ('pele-el
-     (when-let* ((res (condition-case nil
-                          (pele-render body
-                                       (list :theme (agent-shell-mermaid--pele-el-theme theme)))
-                        (error nil)))
-                 ((plist-get res :ok))
-                 (svg (plist-get res :svg))
-                 ((and (stringp svg) (string-prefix-p "<svg" (string-trim-left svg)))))
-       (agent-shell-mermaid--write-atomic
-        (agent-shell-mermaid--inline-pele-svg svg theme)
-        file)
-       file))
-    ((or 'pele 'pelers)
-     (let ((svg (with-temp-buffer
-                  (insert body)
-                  (let ((coding-system-for-write 'utf-8-unix)
-                        (coding-system-for-read 'utf-8-unix))
-                    (when (zerop (call-process-region
-                                  (point-min) (point-max) exe t '(t nil)))
-                      (buffer-string))))))
-       (when (and svg (string-prefix-p "<svg" (string-trim-left svg)))
-         (agent-shell-mermaid--write-atomic
-          (agent-shell-mermaid--inline-pele-svg svg theme)
-          file)
-         file)))
-    ('mmdc
-     (let* ((dir (file-name-directory file))
-            (_ (make-directory dir t))
-            (in-file (make-temp-file (expand-file-name ".in-" dir) nil ".mmd"))
-            (out-file (make-temp-file (expand-file-name ".out-" dir) nil ".png"))
-            (cfg-json (agent-shell-mermaid--mmdc-config-json theme))
-            (cfg-file (when cfg-json
-                        (make-temp-file (expand-file-name ".cfg-" dir) nil ".json"))))
-       (unwind-protect
-           (progn
-             (let ((coding-system-for-write 'utf-8-unix))
-               (write-region body nil in-file nil 'silent)
-               (when cfg-file
-                 (write-region cfg-json nil cfg-file nil 'silent)))
-             (when (and (zerop (apply #'call-process exe nil nil nil
-                                      (agent-shell-mermaid--mmdc-args in-file out-file cfg-file)))
-                        (agent-shell-mermaid--file-valid-p out-file))
-               (rename-file out-file file t)
-               file))
-         (ignore-errors (delete-file in-file))
-         (when cfg-file (ignore-errors (delete-file cfg-file)))
-         (when (file-exists-p out-file)
-           (ignore-errors (delete-file out-file))))))))
+  (condition-case nil
+      (pcase backend
+        ('pele-el
+         (when-let* ((res (pele-render
+                           body
+                           (list :theme (agent-shell-mermaid--pele-el-theme theme))))
+                     ((plist-get res :ok)))
+           (agent-shell-mermaid--save-pele-svg (plist-get res :svg) theme file)))
+        ((or 'pele 'pelers)
+         (let ((svg (with-temp-buffer
+                      (insert body)
+                      (let ((coding-system-for-write 'utf-8-unix)
+                            (coding-system-for-read 'utf-8-unix))
+                        (when (zerop (call-process-region
+                                      (point-min) (point-max) exe t '(t nil)))
+                          (buffer-string))))))
+           (agent-shell-mermaid--save-pele-svg svg theme file)))
+        ('mmdc
+         (let ((files (agent-shell-mermaid--mmdc-prepare
+                       (file-name-directory file) body theme)))
+           (unwind-protect
+               (cl-destructuring-bind (in-file out-file cfg-file) files
+                 (when (and (zerop (apply #'call-process exe nil nil nil
+                                          (agent-shell-mermaid--mmdc-args
+                                           in-file out-file cfg-file)))
+                            (agent-shell-mermaid--file-valid-p out-file))
+                   (rename-file out-file file t)
+                   file))
+             (agent-shell-mermaid--mmdc-cleanup files)))))
+    (error nil)))
 
-(defun agent-shell-mermaid--render-async (backend exe body theme file callback)
+(defun agent-shell-mermaid--render-async (backend exe body theme file callback &optional valid-p)
   "Asynchronously render Mermaid BODY with BACKEND (EXE) into FILE.
-THEME is the semantic theme alist.  Calls CALLBACK with FILE on success or nil."
-  (pcase backend
-    ('pele-el
-     (condition-case nil
-         (pele-render-async
-          body
-          (lambda (res)
-            (let ((result nil)
-                  (svg (plist-get res :svg)))
-              (when (and (plist-get res :ok)
-                         (stringp svg)
-                         (string-prefix-p "<svg" (string-trim-left svg)))
-                (agent-shell-mermaid--write-atomic
-                 (agent-shell-mermaid--inline-pele-svg svg theme)
-                 file)
-                (setq result file))
-              (funcall callback result)))
-          (list :theme (agent-shell-mermaid--pele-el-theme theme)))
-       (error (funcall callback nil))))
-    ((or 'pele 'pelers)
-     (let* ((out-buf (generate-new-buffer " *agent-shell-mermaid-out*"))
-            (err-buf (generate-new-buffer " *agent-shell-mermaid-err*"))
-            (proc (make-process
-                   :name "agent-shell-mermaid"
-                   :buffer out-buf
-                   :stderr err-buf
-                   :command (list exe)
-                   :connection-type 'pipe
-                   :coding '(utf-8-unix . utf-8-unix)
-                   :noquery t
-                   :sentinel
-                   (lambda (p _event)
-                     (unless (process-live-p p)
-                       (let ((result nil))
-                         (unwind-protect
-                             (when (and (eq (process-status p) 'exit)
-                                        (zerop (process-exit-status p))
-                                        (buffer-live-p out-buf))
-                               (let ((svg (with-current-buffer out-buf (buffer-string))))
-                                 (when (string-prefix-p "<svg" (string-trim-left svg))
-                                   (agent-shell-mermaid--write-atomic
-                                    (agent-shell-mermaid--inline-pele-svg svg theme)
-                                    file)
-                                   (setq result file))))
-                           (when (buffer-live-p out-buf) (kill-buffer out-buf))
-                           (when (buffer-live-p err-buf) (kill-buffer err-buf)))
-                         (funcall callback result)))))))
-       (process-send-string proc body)
-       (process-send-eof proc)))
-    ('mmdc
-     (let* ((dir (file-name-directory file))
-            (_ (make-directory dir t))
-            (in-file (make-temp-file (expand-file-name ".in-" dir) nil ".mmd"))
-            (out-file (make-temp-file (expand-file-name ".out-" dir) nil ".png"))
-            (cfg-json (agent-shell-mermaid--mmdc-config-json theme))
-            (cfg-file (when cfg-json
-                        (make-temp-file (expand-file-name ".cfg-" dir) nil ".json")))
-            (err-buf (generate-new-buffer " *agent-shell-mermaid-err*")))
-       (let ((coding-system-for-write 'utf-8-unix))
-         (write-region body nil in-file nil 'silent)
-         (when cfg-file
-           (write-region cfg-json nil cfg-file nil 'silent)))
-       (make-process
-        :name "agent-shell-mermaid"
-        :buffer nil
-        :stderr err-buf
-        :command (cons exe (agent-shell-mermaid--mmdc-args in-file out-file cfg-file))
-        :connection-type 'pipe
-        :noquery t
-        :sentinel
-        (lambda (p _event)
-          (unless (process-live-p p)
-            (let ((result nil))
-              (unwind-protect
-                  (when (and (eq (process-status p) 'exit)
-                             (zerop (process-exit-status p))
-                             (agent-shell-mermaid--file-valid-p out-file))
-                    (rename-file out-file file t)
-                    (setq result file))
-                (ignore-errors (delete-file in-file))
-                (when cfg-file (ignore-errors (delete-file cfg-file)))
-                (when (file-exists-p out-file)
-                  (ignore-errors (delete-file out-file)))
-                (when (buffer-live-p err-buf) (kill-buffer err-buf)))
-              (funcall callback result)))))))))
+THEME is the semantic theme alist.  Calls CALLBACK with FILE on success or nil.
+When VALID-P is non-nil, skip writing FILE if `(funcall VALID-P)' returns nil."
+  (let* ((called nil)
+         (svg-css agent-shell-mermaid-svg-css)
+         (cache-dir-setting agent-shell-mermaid-cache-directory)
+         (still-valid-p (lambda () (or (null valid-p) (funcall valid-p))))
+         (done (lambda (res)
+                 (unless called
+                   (setq called t)
+                   (funcall callback res)))))
+    (pcase backend
+      ('pele-el
+       (condition-case nil
+           (pele-render-async
+            body
+            (lambda (res)
+              (funcall done
+                       (when (and (not called)
+                                  (plist-get res :ok)
+                                  (funcall still-valid-p))
+                         (condition-case nil
+                             (let ((agent-shell-mermaid-svg-css svg-css)
+                                   (agent-shell-mermaid-cache-directory cache-dir-setting))
+                               (agent-shell-mermaid--save-pele-svg
+                                (plist-get res :svg) theme file))
+                           (error nil)))))
+            (list :theme (agent-shell-mermaid--pele-el-theme theme)))
+         (error (funcall done nil))))
+      ((or 'pele 'pelers)
+       (let* ((out-buf nil)
+              (err-buf nil)
+              (proc nil)
+              (started nil)
+              (cleanup (lambda ()
+                         (when (buffer-live-p out-buf) (kill-buffer out-buf))
+                         (when (buffer-live-p err-buf) (kill-buffer err-buf)))))
+         (condition-case nil
+             (unwind-protect
+                 (progn
+                   (setq out-buf (generate-new-buffer " *agent-shell-mermaid-out*")
+                         err-buf (generate-new-buffer " *agent-shell-mermaid-err*")
+                         proc
+                         (make-process
+                          :name "agent-shell-mermaid"
+                          :buffer out-buf
+                          :stderr err-buf
+                          :command (list exe)
+                          :connection-type 'pipe
+                          :coding '(utf-8-unix . utf-8-unix)
+                          :noquery t
+                          :sentinel
+                          (lambda (p _event)
+                            (unless (process-live-p p)
+                              (let ((result nil))
+                                (unwind-protect
+                                    (when (and (not called)
+                                               (eq (process-status p) 'exit)
+                                               (zerop (process-exit-status p))
+                                               (buffer-live-p out-buf)
+                                               (funcall still-valid-p))
+                                      (setq result
+                                            (condition-case nil
+                                                (let ((agent-shell-mermaid-svg-css svg-css)
+                                                      (agent-shell-mermaid-cache-directory cache-dir-setting))
+                                                  (agent-shell-mermaid--save-pele-svg
+                                                   (with-current-buffer out-buf (buffer-string))
+                                                   theme file))
+                                              (error nil))))
+                                  (funcall cleanup))
+                                (funcall done result))))))
+                   (process-send-string proc body)
+                   (process-send-eof proc)
+                   (setq started t))
+               (unless started
+                 (when (processp proc)
+                   (ignore-errors (set-process-sentinel proc #'ignore))
+                   (when (process-live-p proc)
+                     (ignore-errors (delete-process proc))))
+                 (funcall cleanup)))
+           (error (funcall done nil)))))
+      ('mmdc
+       (let* ((files nil)
+              (err-buf nil)
+              (proc nil)
+              (started nil)
+              (cleanup (lambda ()
+                         (agent-shell-mermaid--mmdc-cleanup files)
+                         (when (buffer-live-p err-buf) (kill-buffer err-buf)))))
+         (condition-case nil
+             (unwind-protect
+                 (progn
+                   (setq files (agent-shell-mermaid--mmdc-prepare
+                                (file-name-directory file) body theme)
+                         err-buf (generate-new-buffer " *agent-shell-mermaid-err*"))
+                   (cl-destructuring-bind (in-file out-file cfg-file) files
+                     (setq proc
+                           (make-process
+                            :name "agent-shell-mermaid"
+                            :buffer nil
+                            :stderr err-buf
+                            :command (cons exe (agent-shell-mermaid--mmdc-args
+                                                in-file out-file cfg-file))
+                            :connection-type 'pipe
+                            :noquery t
+                            :sentinel
+                            (lambda (p _event)
+                              (unless (process-live-p p)
+                                (let ((result nil))
+                                  (unwind-protect
+                                      (when (and (not called)
+                                                 (eq (process-status p) 'exit)
+                                                 (zerop (process-exit-status p))
+                                                 (funcall still-valid-p))
+                                        (condition-case nil
+                                            (when (agent-shell-mermaid--file-valid-p out-file)
+                                              (rename-file out-file file t)
+                                              (setq result file))
+                                          (error nil)))
+                                    (funcall cleanup))
+                                  (funcall done result)))))))
+                   (setq started t))
+               (unless started
+                 (when (processp proc)
+                   (ignore-errors (set-process-sentinel proc #'ignore))
+                   (when (process-live-p proc)
+                     (ignore-errors (delete-process proc))))
+                 (funcall cleanup)))
+           (error (funcall done nil))))))))
 
 ;;; Buffer display integration
 
@@ -554,8 +645,9 @@ THEME is the semantic theme alist.  Calls CALLBACK with FILE on success or nil."
       (1- end)
     end))
 
-(defun agent-shell-mermaid--apply-image (start end file body)
-  "Display rendered diagram FILE over [START, END) with Mermaid source BODY."
+(defun agent-shell-mermaid--apply-image (start end file body &optional render-id)
+  "Display rendered diagram FILE over [START, END) with Mermaid source BODY.
+When RENDER-ID is non-nil, record it as the span's render token."
   (let* ((inhibit-read-only t)
          (dend (agent-shell-mermaid--display-end start end))
          (image (create-image file nil nil
@@ -579,7 +671,8 @@ THEME is the semantic theme alist.  Calls CALLBACK with FILE on success or nil."
       (add-text-properties
        start end
        `(agent-shell-markdown-frozen t
-         agent-shell-mermaid-body ,body
+         agent-shell-mermaid-body ,(copy-sequence body)
+         ,@(when render-id (list 'agent-shell-mermaid-render-id render-id))
          rear-nonsticky ,agent-shell-mermaid--rear-nonsticky))
       (when (and (fboundp 'agent-shell-markdown--put-hint-sensor)
                  (fboundp 'agent-shell-markdown--image-hint))
@@ -591,8 +684,8 @@ THEME is the semantic theme alist.  Calls CALLBACK with FILE on success or nil."
                               :keymap keymap)))
              (concat hint ", s to toggle source"))))))))
 
-(defun agent-shell-mermaid--fallback-to-code (start end)
-  "Unfreeze a failed async Mermaid block at [START, END) and style it as code."
+(defun agent-shell-mermaid--clear-span (start end)
+  "Strip all Mermaid text properties from [START, END)."
   (let ((inhibit-read-only t))
     (with-silent-modifications
       (remove-text-properties start end
@@ -605,67 +698,123 @@ THEME is the semantic theme alist.  Calls CALLBACK with FILE on success or nil."
                                 agent-shell-markdown-image-window-width nil
                                 agent-shell-markdown-frozen nil
                                 agent-shell-mermaid-body nil
-                                rear-nonsticky nil)))
+                                agent-shell-mermaid-render-id nil
+                                rear-nonsticky nil)))))
+
+(defun agent-shell-mermaid--fallback-to-code (start end)
+  "Clear Mermaid properties on [START, END) and style the block as code."
+  (agent-shell-mermaid--clear-span start end)
+  (let ((inhibit-read-only t))
     (when (fboundp 'agent-shell-markdown--style-source-blocks)
       (save-excursion
         (save-restriction
           (narrow-to-region start end)
           (agent-shell-markdown--style-source-blocks :highlight-blocks t))))))
 
-(defun agent-shell-mermaid--render-block (start end body &optional force-sync bypass-cache)
+(defun agent-shell-mermaid--render-block (start end body &optional bypass-cache)
   "Render Mermaid BODY for [START, END) using the configured backend.
-When FORCE-SYNC is non-nil, render synchronously.  When BYPASS-CACHE is
-non-nil, ignore any existing cached image."
+When BYPASS-CACHE is non-nil, ignore any existing cached image."
   (when-let* ((resolved (agent-shell-mermaid--resolve-backend))
               (backend (car resolved))
               (exe (cdr resolved))
-              ((image-type-available-p (agent-shell-mermaid--backend-image-type backend))))
+              ((image-type-available-p (agent-shell-mermaid--backend-image-type backend)))
+              ((condition-case nil
+                   (progn
+                     (agent-shell-mermaid--ensure-cache-dir
+                      (agent-shell-mermaid--cache-dir))
+                     t)
+                 (error nil))))
     (let* ((theme (agent-shell-mermaid--theme))
            (theme-key (if (memq backend '(pele-el pele pelers))
                           (cons theme agent-shell-mermaid-svg-css)
                         (cons (if (agent-shell-mermaid--dark-theme-p) 'dark 'light)
                               agent-shell-mermaid-theme)))
            (file (agent-shell-mermaid--cache-file backend body theme-key))
+           (token (cl-incf agent-shell-mermaid--render-seq))
            (use-async (and agent-shell-mermaid-async
-                           (not force-sync)
                            (not (string-prefix-p " " (buffer-name))))))
-      (when (and bypass-cache (file-exists-p file))
-        (ignore-errors (delete-file file)))
       (cond
-       ((agent-shell-mermaid--file-valid-p file)
-        (agent-shell-mermaid--apply-image start end file body))
+       ((and (not bypass-cache) (agent-shell-mermaid--file-valid-p file))
+        (agent-shell-mermaid--apply-image start end file body token))
        (use-async
         ;; Freeze the span so `--style-source-blocks' leaves the fences intact
         ;; while the renderer process runs; sentinel either applies the image or
         ;; unfreezes and styles it as a regular code block on failure.
-        (let ((inhibit-read-only t)
-              (buf (current-buffer))
-              (start-m (copy-marker start))
-              (end-m (copy-marker end)))
-          (with-silent-modifications
-            (add-text-properties
-             start end
-             `(agent-shell-markdown-frozen t
-               agent-shell-mermaid-body ,body
-               rear-nonsticky ,agent-shell-mermaid--rear-nonsticky)))
-          (agent-shell-mermaid--render-async
-           backend exe body theme file
-           (lambda (rendered-file)
-             (unwind-protect
-                 (when (buffer-live-p buf)
-                   (with-current-buffer buf
-                     (let ((s (marker-position start-m))
-                           (e (marker-position end-m)))
-                       (when (and s e (< s e) (<= e (point-max)))
-                         (if rendered-file
-                             (agent-shell-mermaid--apply-image s e rendered-file body)
-                           (agent-shell-mermaid--fallback-to-code s e))))))
-               (set-marker start-m nil)
-               (set-marker end-m nil))))))
+        (let* ((inhibit-read-only t)
+               (buf (current-buffer))
+               (start-m (copy-marker start))
+               (end-m (copy-marker end))
+               (span-valid-p
+                (lambda ()
+                  (and (buffer-live-p buf)
+                       (with-current-buffer buf
+                         (save-restriction
+                           (widen)
+                           (let ((s (marker-position start-m))
+                                 (e (marker-position end-m)))
+                             (and s e (<= (point-min) s) (< s e) (<= e (point-max))
+                                  (bound-and-true-p agent-shell-mermaid-mode)
+                                  (eql (get-text-property s 'agent-shell-mermaid-render-id)
+                                       token))))))))
+               (dispatched nil)
+               (callback-ran nil))
+          (unwind-protect
+              (progn
+                (with-silent-modifications
+                  (add-text-properties
+                   start end
+                   `(agent-shell-markdown-frozen t
+                     agent-shell-mermaid-body ,(copy-sequence body)
+                     agent-shell-mermaid-render-id ,token
+                     rear-nonsticky ,agent-shell-mermaid--rear-nonsticky)))
+                (agent-shell-mermaid--render-async
+                 backend exe body theme file
+                 (lambda (rendered-file)
+                   (setq callback-ran t)
+                   (unwind-protect
+                       (when (funcall span-valid-p)
+                         (with-current-buffer buf
+                           (save-restriction
+                             (widen)
+                             (let ((s (marker-position start-m))
+                                   (e (marker-position end-m)))
+                               (cond
+                                (rendered-file
+                                 (agent-shell-mermaid--apply-image s e rendered-file body token))
+                                ((get-text-property s 'display)
+                                 (let ((inhibit-read-only t))
+                                   (with-silent-modifications
+                                     (remove-text-properties
+                                      s e '(agent-shell-mermaid-render-id nil)))))
+                                (t
+                                 (agent-shell-mermaid--fallback-to-code s e)))))))
+                     (set-marker start-m nil)
+                     (set-marker end-m nil)))
+                 span-valid-p)
+                (setq dispatched t))
+            (unless (or dispatched callback-ran)
+              (when (funcall span-valid-p)
+                (with-current-buffer buf
+                  (save-restriction
+                    (widen)
+                    (let ((s (marker-position start-m))
+                          (e (marker-position end-m)))
+                      (agent-shell-mermaid--clear-span s e)))))
+              (set-marker start-m nil)
+              (set-marker end-m nil)))))
        (t
-        (when-let* ((rendered (agent-shell-mermaid--render-sync
-                               backend exe body theme file)))
-          (agent-shell-mermaid--apply-image start end rendered body)))))))
+        (let ((rendered (agent-shell-mermaid--render-sync
+                         backend exe body theme file)))
+          (cond
+           (rendered
+            (agent-shell-mermaid--apply-image start end rendered body token))
+           ((get-text-property start 'display)
+            (let ((inhibit-read-only t))
+              (with-silent-modifications
+                (remove-text-properties start end
+                                        '(agent-shell-mermaid-render-id nil)))))
+           ((get-text-property start 'agent-shell-mermaid-render-id)
+            (agent-shell-mermaid--fallback-to-code start end)))))))))
 
 (defun agent-shell-mermaid--render (context)
   "Hook for `agent-shell-markdown-render-functions' rendering Mermaid fences.
@@ -689,9 +838,9 @@ CONTEXT is the render context alist supplied by `agent-shell-markdown'."
 
 (defun agent-shell-mermaid--span-at (pos)
   "Return `(BEG . END)' of the Mermaid span at POS, or nil."
-  (when (get-text-property pos 'agent-shell-mermaid-body)
+  (when-let* ((body (get-text-property pos 'agent-shell-mermaid-body)))
     (let ((beg (if (and (> pos (point-min))
-                        (get-text-property (1- pos) 'agent-shell-mermaid-body))
+                        (eq (get-text-property (1- pos) 'agent-shell-mermaid-body) body))
                    (or (previous-single-property-change
                         pos 'agent-shell-mermaid-body)
                        (point-min))
@@ -705,40 +854,52 @@ CONTEXT is the render context alist supplied by `agent-shell-markdown'."
 (defun agent-shell-mermaid-toggle-source ()
   "Toggle between rendered diagram and raw Mermaid source at point."
   (interactive)
-  (let ((span (agent-shell-mermaid--span-at (point))))
-    (unless span
-      (user-error "No Mermaid diagram at point"))
-    (let* ((beg (car span))
-           (end (cdr span))
-           (dend (agent-shell-mermaid--display-end beg end))
-           (body (get-text-property beg 'agent-shell-mermaid-body))
-           (inhibit-read-only t))
-      (if (get-text-property beg 'display)
-          (with-silent-modifications
-            (remove-text-properties
-             beg dend
-             '(display nil
-               agent-shell-markdown-image-width-ratio nil
-               agent-shell-markdown-image-window-width nil)))
-        (agent-shell-mermaid--render-block beg end body)))))
+  (save-restriction
+    (widen)
+    (let ((span (agent-shell-mermaid--span-at (point))))
+      (unless span
+        (user-error "No Mermaid diagram at point"))
+      (let* ((beg (car span))
+             (end (cdr span))
+             (dend (agent-shell-mermaid--display-end beg end))
+             (body (get-text-property beg 'agent-shell-mermaid-body))
+             (inhibit-read-only t))
+        (if (get-text-property beg 'display)
+            (with-silent-modifications
+              (remove-text-properties
+               beg dend
+               '(display nil
+                 agent-shell-markdown-image-width-ratio nil
+                 agent-shell-markdown-image-window-width nil))
+              (remove-text-properties
+               beg end
+               '(agent-shell-mermaid-render-id nil)))
+          (agent-shell-mermaid--render-block beg end body))))))
 
 ;;;###autoload
 (defun agent-shell-mermaid-refresh (&optional bypass-cache)
   "Re-render Mermaid diagrams in the current buffer for the active theme.
-With prefix argument BYPASS-CACHE, discard cached images and re-render."
+With prefix argument BYPASS-CACHE, ignore cached images and re-render."
   (interactive "P")
   (when (display-graphic-p)
     (save-excursion
-      (goto-char (point-min))
-      (let ((pos (point-min)))
-        (while (< pos (point-max))
-          (let* ((body (get-text-property pos 'agent-shell-mermaid-body))
-                 (next (or (next-single-property-change
-                            pos 'agent-shell-mermaid-body)
-                           (point-max))))
-            (when (and body (or bypass-cache (get-text-property pos 'display)))
-              (agent-shell-mermaid--render-block pos next body nil bypass-cache))
-            (setq pos next)))))))
+      (save-restriction
+        (widen)
+        (let ((pos (point-min)))
+          (while (< pos (point-max))
+            (let* ((body (get-text-property pos 'agent-shell-mermaid-body))
+                   (next-pos (or (next-single-property-change
+                                  pos 'agent-shell-mermaid-body)
+                                 (point-max)))
+                   (next (copy-marker next-pos)))
+              (unwind-protect
+                  (progn
+                    (when (and body (or bypass-cache
+                                        (get-text-property pos 'display)
+                                        (get-text-property pos 'agent-shell-mermaid-render-id)))
+                      (agent-shell-mermaid--render-block pos next-pos body bypass-cache))
+                    (setq pos (marker-position next)))
+                (set-marker next nil)))))))))
 
 ;;;###autoload
 (defun agent-shell-mermaid-on-theme-change (&rest _)
@@ -762,24 +923,18 @@ Suitable for `enable-theme-functions' or `doom-load-theme-hook'."
 
 (defun agent-shell-mermaid--clear-buffer ()
   "Remove Mermaid image displays from the current buffer."
-  (let ((inhibit-read-only t))
-    (with-silent-modifications
-      (save-excursion
-        (let ((pos (point-min)))
-          (while (< pos (point-max))
-            (let* ((body (get-text-property pos 'agent-shell-mermaid-body))
-                   (next (or (next-single-property-change
-                              pos 'agent-shell-mermaid-body)
-                             (point-max))))
-              (when body
-                (remove-text-properties
-                 pos next
-                 '(display nil keymap nil pointer nil help-echo nil
-                   cursor-sensor-functions nil
-                   agent-shell-markdown-image-width-ratio nil
-                   agent-shell-markdown-image-window-width nil
-                   agent-shell-mermaid-body nil)))
-              (setq pos next))))))))
+  (save-excursion
+    (save-restriction
+      (widen)
+      (let ((pos (point-min)))
+        (while (< pos (point-max))
+          (let* ((body (get-text-property pos 'agent-shell-mermaid-body))
+                 (next (or (next-single-property-change
+                            pos 'agent-shell-mermaid-body)
+                           (point-max))))
+            (when body
+              (agent-shell-mermaid--clear-span pos next))
+            (setq pos next)))))))
 
 ;;;###autoload
 (define-minor-mode agent-shell-mermaid-mode
